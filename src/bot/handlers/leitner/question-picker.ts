@@ -8,7 +8,9 @@ import {
   pickNextNewWord,
   pickNextNewWordByLesson,
   pickNextLeechWord,
+  pickNextReviewWordByLesson,
   countNewWords,
+  countDueWords,
   getLessonNameById,
   DbWord,
 } from "../../../db/leitner";
@@ -20,6 +22,7 @@ import {
   LeitnerQuestionRow,
   ReviewMode,
   isLessonMode,
+  isReviewLessonMode,
   getLessonIdFromMode,
   getLevelFromMode,
   isReviewModeType,
@@ -150,6 +153,15 @@ export async function pickRandomQuestionAny(
  */
 export async function pickWordForMode(env: Env, userId: number, mode: ReviewMode): Promise<DbWord | null> {
   if (mode === "leech") return pickNextLeechWord(env, userId);
+  if (isReviewLessonMode(mode)) {
+    const lessonId = getLessonIdFromMode(mode);
+    if (lessonId !== undefined) {
+      const rawName = await getLessonNameById(env, lessonId);
+      return pickNextReviewWordByLesson(env, userId, trimLessonName(rawName));
+    }
+    return pickNextReviewWord(env, userId);
+  }
+  if (mode === "reviewB") return pickNextReviewWord(env, userId, undefined, "book");
   if (isLessonMode(mode)) {
     const lessonId = getLessonIdFromMode(mode);
     if (lessonId !== undefined) {
@@ -279,6 +291,37 @@ export async function sendCompletionMessage(
   chatId: number,
   mode: ReviewMode
 ): Promise<void> {
+  // Filtered review (book order / one lesson / one level) finished, but other
+  // review words may still be waiting — offer them instead of a dead end.
+  if (isReviewModeType(mode) && mode !== "review") {
+    let label = "این مرور";
+    if (isReviewLessonMode(mode)) {
+      const lessonId = getLessonIdFromMode(mode);
+      const lessonName = lessonId !== undefined ? trimLessonName(await getLessonNameById(env, lessonId)) : null;
+      label = lessonName ? `مرور درس «${lessonName}»` : "مرور این درس";
+    } else if (mode !== "reviewB") {
+      const level = getLevelFromMode(mode);
+      if (level) label = `مرور سطح ${level}`;
+    }
+    const remaining = mode === "reviewB" ? 0 : await countDueWords(env, user.id);
+    if (remaining === 0) {
+      // Nothing else is due → same as finishing the full review.
+      mode = "review";
+    } else {
+      const text = `${pe("🎉")} <b>${label} تموم شد! آفرین</b> ${pe("💪")}\n\n` +
+        `📋 هنوز <b>${remaining}</b> واژه‌ی دیگه برای مرور امروز داری.`;
+      await sendMessage(env, chatId, text, {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: `📋 مرور بقیه واژه‌ها (${remaining})`, callback_data: `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:pick`, style: "success" }],
+            [{ text: "🏠 بازگشت به منو", callback_data: `${CB_PREFIX.LEITNER_EXIT_CONFIRM}:${mode}` }],
+          ],
+        },
+      });
+      return;
+    }
+  }
+
   if (mode === "review") {
     const newCount = await countNewWords(env, user.id);
     let text = `${pe("🎉")} <b>تبریک! همه مرورهای امروز رو تموم کردی!</b> ${pe("💪")}`;

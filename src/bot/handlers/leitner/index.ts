@@ -47,6 +47,7 @@ import {
 } from "./question-picker";
 import {
   handleLessonPicker,
+  handleReviewLessonPicker,
   handleLessonTransition,
   checkLessonTransitionAndSend,
 } from "./lesson-picker";
@@ -734,7 +735,7 @@ async function handleNewLevel(
   ]);
 
   if (action === "pick") {
-    // Show level selection menu with counts
+    // Show the "how do you want to learn?" menu with counts
     const levelCounts = await countNewWordsByLevel(env, user.id);
     const total = levelCounts.reduce((sum, l) => sum + l.count, 0);
 
@@ -745,8 +746,11 @@ async function handleNewLevel(
       return;
     }
 
-    let text = "🆕 <b>واژه‌های جدید</b>\n\nکدوم سطح رو میخوای شروع کنی؟\n\n";
-    text += `📚 به‌ترتیب کتاب: <b>${total}</b> واژه\n`;
+    let text = `🆕 <b>واژه‌های جدید</b>\n\n`;
+    text += `<b>${total}</b> واژه‌ی جدید آماده‌ی یادگیری داری. چطوری جلو بریم؟\n\n`;
+    text += `📚 <b>به‌ترتیب کتاب:</b> از اول کتاب، درس به درس جلو میری\n`;
+    text += `📖 <b>بر اساس درس:</b> خودت درسی که می‌خوای رو انتخاب می‌کنی\n`;
+    text += `📗 <b>بر اساس سطح:</b> فقط واژه‌های یک سطح میان\n`;
     const keyboard: InlineKeyboardButton[][] = [];
 
     // Primary options first: book-order (green) then lesson-based (blue)
@@ -755,7 +759,6 @@ async function handleNewLevel(
 
     for (const { level, count } of levelCounts) {
       if (count > 0) {
-        text += `📗 سطح ${level}: <b>${count}</b> واژه\n`;
         keyboard.push([{
           text: `📗 سطح ${level} (${count} واژه)`,
           callback_data: `${CB_PREFIX.LEITNER_NEW_LEVEL}:${level}`
@@ -780,6 +783,17 @@ async function handleNewLevel(
   await sendLeitnerQuestion(env, user, chatId, mode);
 }
 
+/**
+ * Review menu: lets the learner choose HOW to review today's due words — the
+ * same choices they have for new words (book order / lesson / level), plus the
+ * default "most urgent first" order that FSRS works best with.
+ *
+ * Callback shapes (prefix LEITNER_REVIEW_LEVEL):
+ *   pick          → show the menu
+ *   1..4          → review one level
+ *   lp:<page>     → lesson list page
+ *   ls:<lessonId> → review one lesson
+ */
 async function handleReviewLevel(
   env: Env,
   callbackQuery: TelegramCallbackQuery,
@@ -790,6 +804,11 @@ async function handleReviewLevel(
 ): Promise<void> {
   const action = parts[1];
 
+  if (action === "lp" || action === "ls") {
+    await handleReviewLessonPicker(env, callbackQuery, user, chatId, messageId, parts);
+    return;
+  }
+
   await Promise.all([
     answerCallbackQuery(env, callbackQuery.id),
     removeInlineKeyboard(env, chatId, messageId),
@@ -797,7 +816,9 @@ async function handleReviewLevel(
 
   if (action === "pick") {
     const levelCounts = await countDueWordsByLevel(env, user.id);
-    const total = levelCounts.reduce((sum, l) => sum + l.count, 0);
+    const levelTotal = levelCounts.reduce((sum, l) => sum + l.count, 0);
+    // Words outside levels 1-4 are still due; count them all for the headline.
+    const total = Math.max(levelTotal, await countDueWords(env, user.id));
 
     if (total === 0) {
       await sendMessage(env, chatId, "✅ مرورهای امروز تکمیل شده! 🎉", {
@@ -806,16 +827,20 @@ async function handleReviewLevel(
       return;
     }
 
-    let text = "📋 <b>مرور واژگان</b>\n\nکدوم سطح رو میخوای مرور کنی؟\n\n";
-    text += `📚 به‌ترتیب کتاب: <b>${total}</b> واژه\n`;
+    let text = `📋 <b>مرور واژگان</b>\n\n`;
+    text += `امروز <b>${total}</b> واژه منتظر مرورن. چطوری مرور کنیم؟\n\n`;
+    text += `⏰ <b>اول فوری‌ترها:</b> واژه‌هایی که مرورشون بیشتر عقب افتاده، اول میان (پیشنهاد ما 👌)\n`;
+    text += `📚 <b>به‌ترتیب کتاب:</b> از اول کتاب، درس به درس مرور می‌کنی\n`;
+    text += `📖 <b>بر اساس درس:</b> فقط واژه‌های درسی که خودت انتخاب می‌کنی\n`;
+    text += `📗 <b>بر اساس سطح:</b> فقط واژه‌های یک سطح میان\n`;
     const keyboard: InlineKeyboardButton[][] = [];
 
-    // Book-order option first (green)
-    keyboard.push([{ text: `📚 به‌ترتیب کتاب (${total} واژه)`, callback_data: `${CB_PREFIX.LEITNER_NEXT}:review`, style: "success" }]);
+    keyboard.push([{ text: `⏰ اول فوری‌ترها (${total} واژه)`, callback_data: `${CB_PREFIX.LEITNER_NEXT}:review`, style: "success" }]);
+    keyboard.push([{ text: `📚 به‌ترتیب کتاب`, callback_data: `${CB_PREFIX.LEITNER_NEXT}:reviewB`, style: "primary" }]);
+    keyboard.push([{ text: "📖 انتخاب بر اساس درس", callback_data: `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:lp:0`, style: "primary" }]);
 
     for (const { level, count } of levelCounts) {
       if (count > 0) {
-        text += `📗 سطح ${level}: <b>${count}</b> واژه\n`;
         keyboard.push([{
           text: `📗 سطح ${level} (${count} واژه)`,
           callback_data: `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:${level}`

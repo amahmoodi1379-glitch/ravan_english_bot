@@ -27,7 +27,24 @@ export interface LeitnerQuestionRow {
   lesson_name: string | null;
 }
 
-export type ReviewMode = "review" | "new" | "leech" | "new1" | "new2" | "new3" | "new4" | "review1" | "review2" | "review3" | "review4" | `newL:${number}`;
+/**
+ * Which pool of words a leitner session draws from:
+ * - "new" / "new1".."new4" / "newL:<lessonId>": new words (book order / level / lesson)
+ * - "review" (most overdue first) / "reviewB" (book order) / "review1".."review4" (level)
+ *   / "revL:<lessonId>" (one lesson): words due for review
+ * - "leech": hard words
+ */
+export type ReviewMode =
+  | "review" | "reviewB" | "new" | "leech"
+  | "new1" | "new2" | "new3" | "new4"
+  | "review1" | "review2" | "review3" | "review4"
+  | `newL:${number}` | `revL:${number}`;
+
+const FIXED_MODES = [
+  "review", "reviewB", "new", "leech",
+  "new1", "new2", "new3", "new4",
+  "review1", "review2", "review3", "review4",
+];
 
 // --- Mode-parsing functions ---
 
@@ -37,8 +54,7 @@ export type ReviewMode = "review" | "new" | "leech" | "new1" | "new2" | "new3" |
  * @returns True if the string is a recognized ReviewMode
  */
 export function isReviewMode(m: string): m is ReviewMode {
-  return ["review", "new", "leech", "new1", "new2", "new3", "new4", "review1", "review2", "review3", "review4"].includes(m)
-    || m.startsWith("newL:");
+  return FIXED_MODES.includes(m) || /^(newL|revL):\d+$/.test(m);
 }
 
 /**
@@ -69,8 +85,10 @@ export function extractMode(parts: string[], fromIndex: number): ReviewMode {
  * @returns The level number, or undefined if the mode has no level suffix
  */
 export function getLevelFromMode(mode: ReviewMode): number | undefined {
-  const match = mode.match(/\d$/);
-  return match ? parseInt(match[0], 10) : undefined;
+  // Anchored so lesson modes ("newL:123", "revL:42") never leak their id's last
+  // digit as a fake level.
+  const match = mode.match(/^(?:new|review)([1-4])$/);
+  return match ? parseInt(match[1], 10) : undefined;
 }
 
 /**
@@ -92,12 +110,21 @@ export function isLessonMode(mode: ReviewMode): boolean {
 }
 
 /**
- * Extract lesson_id from a lesson-filtered mode like "newL:123".
+ * Returns true if the mode is a lesson-filtered review mode (e.g., "revL:123").
+ * @param mode - The ReviewMode to check
+ * @returns True if the mode starts with "revL:"
+ */
+export function isReviewLessonMode(mode: ReviewMode): boolean {
+  return mode.startsWith("revL:");
+}
+
+/**
+ * Extract lesson_id from a lesson-filtered mode like "newL:123" or "revL:123".
  * @param mode - The ReviewMode to extract the lesson ID from
  * @returns The lesson ID number, or undefined if not a lesson mode
  */
 export function getLessonIdFromMode(mode: ReviewMode): number | undefined {
-  if (!mode.startsWith("newL:")) return undefined;
+  if (!mode.startsWith("newL:") && !mode.startsWith("revL:")) return undefined;
   const id = parseInt(mode.slice(5), 10);
   return isNaN(id) ? undefined : id;
 }
@@ -108,7 +135,7 @@ export function getLessonIdFromMode(mode: ReviewMode): number | undefined {
  * @returns True if the mode represents a review session
  */
 export function isReviewModeType(mode: ReviewMode): boolean {
-  return mode === "review" || mode.startsWith("review");
+  return mode.startsWith("review") || mode.startsWith("revL:");
 }
 
 // --- Button builders (single source of truth) ---

@@ -10,21 +10,23 @@ import { pe } from "../premium-emojis";
 import {
   createReadingSession,
   getReadingSessionById,
-  getNextQuestionForSession,
-  recordQuestionShown,
   getSessionStats,
   prepareUpdateSessionXp,
   getNewCorrectCount,
   getTextQuestionCount,
-  DbTextQuestion,
+  addRemainingExamQuestions,
+  getExamQuestion,
+  getUnansweredPositions,
+  ExamQuestion,
   ReadingSession
 } from "../../db/reading";
 import { queryAll, queryOne, execute, prepare, SqlGuard, batch } from "../../db/client";
+import { escapeHtml } from "../../utils/html";
 import { calculateAndPrepareXpForReading, checkAndUpdateStreak } from "../../db/xp";
 import { evaluateThresholdBadges } from "../../db/badges";
 import { notifyNewBadges } from "./medals";
 import { CB_PREFIX, STALE_SESSION_HOURS } from "../../config/constants";
-import { getMainMenuKeyboard, getTrainingMenuKeyboard } from "../keyboards";
+import { getTrainingMenuKeyboard } from "../keyboards";
 import { optionLetterToNumber } from "../../utils/options";
 
 interface SummaryQuestionRow {
@@ -137,8 +139,10 @@ export async function checkAndCancelStaleSession(env: Env, user: DbUser, chatId:
       await sendMessage(
         env,
         chatId,
-        "📖 یک تست درک مطلب فعال داری! روی دکمه‌های سوالات کلیک کن.\nاگه می‌خوای لغوش کنی، دکمه «❌ انصراف و خروج» رو بزن.",
-        { reply_markup: getMainMenuKeyboard() }
+        "📖 یه آزمون درک مطلب نیمه‌کاره داری!\n" +
+          "بالاتر برو و به سوال‌ها جواب بده، بعد «🏁 پایان آزمون» رو بزن.\n" +
+          "یا همین‌جا یکی از دکمه‌های زیر رو انتخاب کن 👇",
+        { reply_markup: examControlsKeyboard(activeReadingSession.id) }
       );
       return true;
     }
@@ -232,8 +236,15 @@ export async function handleReadingTextChosen(env: Env, callbackQuery: TelegramC
     }
 
     // Size the session to the FULL set of questions for this text, so the user
-    // is asked every question (in random order), exam-style.
-    const questionCount = await getTextQuestionCount(env, startTextId);
+    // is asked every question, exam-style.
+    const [questionCount, readingText] = await Promise.all([
+      getTextQuestionCount(env, startTextId),
+      queryOne<{ title: string; body_en: string }>(
+        env,
+        `SELECT title, body_en FROM reading_texts WHERE id = ?`,
+        [startTextId]
+      ),
+    ]);
     if (questionCount === 0) {
       await answerCallbackQuery(env, callbackQuery.id);
       await editMessageText(env, chatId, messageId, "برای این متن هنوز سوالی ثبت نشده است ❗️");
@@ -244,24 +255,35 @@ export async function handleReadingTextChosen(env: Env, callbackQuery: TelegramC
     }
 
     const session = await createReadingSession(env, user.id, startTextId, questionCount);
+    const questions = await addRemainingExamQuestions(env, session, user.id);
 
     await answerCallbackQuery(env, callbackQuery.id, "آزمون شروع شد ✏️", false);
+
+    if (questions.length === 0) {
+      await execute(env, `UPDATE reading_sessions SET status = 'cancelled' WHERE id = ?`, [session.id]);
+      await editMessageText(env, chatId, messageId, "برای این متن هنوز سوالی ثبت نشده است ❗️");
+      await sendMessage(env, chatId, "به منوی تمرین‌ها برمی‌گردی 👇", {
+        reply_markup: getTrainingMenuKeyboard()
+      });
+      return;
+    }
 
     await editMessageText(
       env,
       chatId,
       messageId,
       `${pe("📖")} <b>آزمون درک مطلب شروع شد</b>\n` +
-        `این آزمون <b>${questionCount}</b> سوال داره.\n` +
-        `وسط آزمون درست/غلط رو نمی‌گیم؛ آخرش نتیجه و پاسخنامه‌ی کامل رو می‌بینی. موفق باشی ✍️`
+        `این آزمون <b>${questions.length}</b> سوال داره و همه‌ی سوال‌ها همین پایین اومدن.\n\n` +
+        `👆👇 بالا و پایین برو و به هر ترتیبی که دوست داری جواب بده.\n` +
+        `✏️ تا قبل از پایان، هر جوابی رو خواستی می‌تونی عوض کنی.\n` +
+        `🏁 آخرش دکمه‌ی «پایان آزمون» رو بزن تا نتیجه و پاسخنامه رو ببینی. موفق باشی ✍️`
     );
 
-    const sent = await sendNextReadingQuestion(env, user, session, chatId);
-    if (!sent) {
-      await sendMessage(env, chatId, "برای این متن هنوز سوالی ثبت نشده است ❗️\nبه منوی تمرین‌ها برمی‌گردی 👇", {
-        reply_markup: getTrainingMenuKeyboard()
-      });
+    if (readingText) {
+      await sendReadingPassage(env, chatId, readingText.title, readingText.body_en);
     }
+    await sendExamQuestions(env, session.id, questions, chatId);
+    await sendExamControls(env, session.id, chatId);
     return;
   }
 
@@ -288,9 +310,12 @@ export async function handleReadingTextChosen(env: Env, callbackQuery: TelegramC
     chatId,
     messageId,
     `${pe("📖")} <b>تست درک مطلب</b>\n\n` +
-      `این متن <b>${questionCount}</b> سوال داره.\n` +
-      `سوال‌ها به‌صورت رندوم پشت‌سرهم میان و وسط آزمون جواب درست/غلط رو نشون نمی‌دیم؛ ` +
-      `آخرش نتیجه و پاسخنامه‌ی کامل رو می‌گیری.\n\nآماده‌ای شروع کنی؟ 👇`,
+      `این متن <b>${questionCount}</b> سوال داره.\n\n` +
+      `اول متن رو برات می‌فرستیم، بعد همه‌ی سوال‌ها رو یکجا.\n` +
+      `• به هر ترتیبی خواستی جواب بده و هر وقت خواستی جوابت رو عوض کن.\n` +
+      `• وسط آزمون درست/غلط رو نمی‌گیم.\n` +
+      `• آخرش دکمه‌ی «🏁 پایان آزمون» رو بزن تا نتیجه و پاسخنامه‌ی کامل رو ببینی.\n\n` +
+      `آماده‌ای شروع کنی؟ 👇`,
     {
       reply_markup: {
         inline_keyboard: [
@@ -302,10 +327,111 @@ export async function handleReadingTextChosen(env: Env, callbackQuery: TelegramC
   );
 }
 
+// --- Exam messages ---
+
+const OPTION_LETTERS = ["A", "B", "C", "D"] as const;
+const OPTION_KEYCAPS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"];
+
 /**
- * Handle the callback when a user selects an answer for a reading comprehension question.
+ * Text of one exam question message. When `chosen` is given, a line under the
+ * options says which option the learner picked (no right/wrong hint).
+ */
+export function buildExamQuestionText(q: ExamQuestion, chosen?: string): string {
+  let text =
+    `<i>سوال ${q.idx} از ${q.total}</i>\n${pe("📖")} <b>${q.question_text}</b>\n\n` +
+    `1️⃣  ${q.option_a}\n` +
+    `2️⃣  ${q.option_b}\n` +
+    `3️⃣  ${q.option_c}\n` +
+    `4️⃣  ${q.option_d}`;
+  if (chosen) {
+    text += `\n\n🔘 جوابت: <b>گزینه ${optionLetterToNumber(chosen)}</b>\n<i>(تا قبل از پایان آزمون می‌تونی عوضش کنی)</i>`;
+  }
+  return text;
+}
+
+/** Answer buttons of one exam question; the chosen option (if any) is marked. */
+export function buildExamQuestionKeyboard(
+  sessionId: number,
+  questionId: number,
+  chosen?: string
+): { inline_keyboard: InlineKeyboardButton[][] } {
+  return {
+    inline_keyboard: [
+      OPTION_LETTERS.map((letter, i) => ({
+        text: chosen === letter ? `🔘 ${i + 1}` : OPTION_KEYCAPS[i],
+        callback_data: `${CB_PREFIX.READING_ANSWER}:${sessionId}:${questionId}:${letter}`,
+        style: chosen === letter ? "success" : "primary",
+      })),
+    ],
+  };
+}
+
+/** Buttons of the exam's control message (finish / cancel). */
+function examControlsKeyboard(sessionId: number): { inline_keyboard: InlineKeyboardButton[][] } {
+  return {
+    inline_keyboard: [
+      [{ text: "🏁 پایان آزمون و دیدن نتیجه", callback_data: `${CB_PREFIX.READING_ANSWER}:${sessionId}:0:FIN`, style: "success" }],
+      [{ text: "❌ انصراف و خروج", callback_data: `${CB_PREFIX.READING_ANSWER}:${sessionId}:0:CANCEL`, style: "danger" }],
+    ],
+  };
+}
+
+const EXAM_CONTROLS_TEXT =
+  `🏁 <b>آخر آزمون</b>\n\n` +
+  `هر وقت جواب سوال‌ها رو دادی، دکمه‌ی زیر رو بزن تا نتیجه و پاسخنامه رو ببینی.\n` +
+  `<i>اگه سوالی رو جا انداخته باشی، قبل از پایان بهت می‌گیم.</i>`;
+
+/** Send the exam's control message (always the last message of the exam). */
+async function sendExamControls(env: Env, sessionId: number, chatId: number): Promise<void> {
+  await sendMessage(env, chatId, EXAM_CONTROLS_TEXT, { reply_markup: examControlsKeyboard(sessionId) });
+}
+
+/** Send every question of the exam as its own message, in exam order. */
+async function sendExamQuestions(env: Env, sessionId: number, questions: ExamQuestion[], chatId: number): Promise<void> {
+  for (const q of questions) {
+    await sendMessage(env, chatId, buildExamQuestionText(q), {
+      reply_markup: buildExamQuestionKeyboard(sessionId, q.id),
+    });
+  }
+}
+
+/** Split a passage into Telegram-sized pieces, breaking on paragraphs, then lines, then spaces. */
+export function splitPassage(body: string, maxLen: number = 3500): string[] {
+  const pieces: string[] = [];
+  let rest = body.trim();
+  while (rest.length > maxLen) {
+    const window = rest.slice(0, maxLen);
+    let cut = window.lastIndexOf("\n\n");
+    if (cut < maxLen / 2) cut = window.lastIndexOf("\n");
+    if (cut < maxLen / 2) cut = window.lastIndexOf(" ");
+    if (cut <= 0) cut = maxLen;
+    pieces.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest.length > 0) pieces.push(rest);
+  return pieces;
+}
+
+/** Send the reading passage (escaped, split if it is long) before the questions. */
+async function sendReadingPassage(env: Env, chatId: number, title: string, body: string): Promise<void> {
+  const pieces = splitPassage(body ?? "");
+  if (pieces.length === 0) return;
+  for (let i = 0; i < pieces.length; i++) {
+    const header = i === 0 ? `📄 <b>${escapeHtml(title)}</b>\n\n` : "";
+    await sendMessage(env, chatId, header + escapeHtml(pieces[i]));
+  }
+}
+
+/**
+ * Handle every button of a running reading exam. Callback data:
+ *   ra:<session>:<question>:A|B|C|D → record / change the answer
+ *   ra:<session>:0:FIN              → finish (asks first if questions are unanswered)
+ *   ra:<session>:0:FINC             → finish even with unanswered questions
+ *   ra:<session>:0:BACK             → "let me go back and answer"
+ *   ra:<session>:<question>:CANCEL  → cancel the exam
+ *   ra:<session>:<question>:SKIP    → legacy button from the old one-by-one flow
  * @param env - The worker environment containing the D1 database binding
- * @param callbackQuery - The Telegram callback query from the answer button press
+ * @param callbackQuery - The Telegram callback query from the button press
  * @returns void
  */
 export async function handleReadingAnswerCallback(env: Env, callbackQuery: TelegramCallbackQuery): Promise<void> {
@@ -318,7 +444,7 @@ export async function handleReadingAnswerCallback(env: Env, callbackQuery: Teleg
 
   const sessionId = Number(parts[1]);
   const questionId = Number(parts[2]);
-  const chosenOption = parts[3];
+  const action = parts[3];
 
   if (!Number.isFinite(sessionId) || !Number.isFinite(questionId)) {
     await answerCallbackQuery(env, callbackQuery.id);
@@ -331,97 +457,102 @@ export async function handleReadingAnswerCallback(env: Env, callbackQuery: Teleg
     return;
   }
   const chatId = message.chat.id;
+  const messageId = message.message_id;
 
-  if (chosenOption === 'CANCEL') {
-    await answerCallbackQuery(env, callbackQuery.id, "آزمون لغو شد 🚫", false);
+  const [user, session] = await Promise.all([
+    getOrCreateUser(env, callbackQuery.from),
+    getReadingSessionById(env, sessionId),
+  ]);
+  if (!session || session.user_id !== user.id) {
+    await answerCallbackQuery(env, callbackQuery.id, "این تست دیگر در دسترس نیست.");
+    return;
+  }
+  if (session.status !== "in_progress") {
+    const note = session.status === "completed" ? "این آزمون تموم شده ✅" : "این آزمون لغو شده.";
+    await Promise.all([
+      answerCallbackQuery(env, callbackQuery.id, note),
+      editMessageReplyMarkup(env, chatId, messageId),
+    ]);
+    return;
+  }
 
-    await execute(env, "UPDATE reading_sessions SET status = 'cancelled' WHERE id = ?", [sessionId]);
-
+  if (action === "CANCEL") {
+    await execute(env, "UPDATE reading_sessions SET status = 'cancelled' WHERE id = ? AND status = 'in_progress'", [sessionId]);
+    await Promise.all([
+      answerCallbackQuery(env, callbackQuery.id, "آزمون لغو شد 🚫", false),
+      editMessageReplyMarkup(env, chatId, messageId),
+    ]);
     await sendMessage(env, chatId, "تست متوقف شد. به منوی تمرین‌ها برگشتی 👇", {
       reply_markup: getTrainingMenuKeyboard()
     });
     return;
   }
 
-  // Skip: the user chose to leave this question unanswered and move on.
-  // We mark the history row as processed (answered_at set) but keep is_correct
-  // NULL so it counts as "بدون پاسخ" in the summary, never as correct/wrong.
-  // No extra reads/writes beyond the single guarded UPDATE the answer path uses.
-  if (chosenOption === 'SKIP') {
-    const [skipUser, skipSession] = await Promise.all([
-      getOrCreateUser(env, callbackQuery.from),
-      getReadingSessionById(env, sessionId),
-    ]);
-    if (!skipSession) {
-      await answerCallbackQuery(env, callbackQuery.id, "این تست دیگر در دسترس نیست.");
-      return;
+  if (action === "FIN" || action === "FINC") {
+    if (action === "FIN") {
+      const unanswered = await getUnansweredPositions(env, sessionId);
+      if (unanswered.length > 0) {
+        await answerCallbackQuery(env, callbackQuery.id);
+        const list = unanswered.join("، ");
+        await editMessageText(
+          env,
+          chatId,
+          messageId,
+          `⚠️ <b>هنوز ${unanswered.length} سوال بی‌جواب داری</b>\n` +
+            `سوال ${list}\n\n` +
+            `اگه الان تموم کنی، این سوال‌ها «بی‌جواب» حساب میشن.\n` +
+            `می‌خوای برگردی و جوابشون بدی؟`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "✏️ برمی‌گردم جواب میدم", callback_data: `${CB_PREFIX.READING_ANSWER}:${sessionId}:0:BACK`, style: "primary" }],
+                [{ text: "🏁 همین الان تموم کن", callback_data: `${CB_PREFIX.READING_ANSWER}:${sessionId}:0:FINC` }],
+              ],
+            },
+          }
+        );
+        return;
+      }
     }
-
-    const skipResult = await execute(
-      env,
-      `UPDATE user_text_question_history
-       SET answered_at = ?
-       WHERE reading_session_id = ?
-         AND user_id = ?
-         AND question_id = ?
-         AND answered_at IS NULL`,
-      [new Date().toISOString(), skipSession.id, skipUser.id, questionId]
-    );
-
-    if (skipResult.meta.changes === 0) {
-      await answerCallbackQuery(env, callbackQuery.id, "⛔️ قبلاً به این سوال رسیدگی شده!");
-      return;
-    }
-
     await Promise.all([
-      answerCallbackQuery(env, callbackQuery.id, "⏭ بدون پاسخ رد شد", false),
-      editMessageReplyMarkup(env, chatId, message.message_id),
+      answerCallbackQuery(env, callbackQuery.id, "آزمون تموم شد 🏁", false),
+      editMessageText(env, chatId, messageId, "🏁 <b>آزمون تموم شد.</b> نتیجه رو پایین ببین 👇"),
     ]);
-
-    const sent = await sendNextReadingQuestion(env, skipUser, skipSession, chatId);
-    if (!sent) {
-      await sendReadingSummary(env, skipUser, skipSession, chatId);
-    }
+    await sendReadingSummary(env, user, session, chatId);
     return;
   }
 
-  // These three reads are independent (user by tg-id, session by id, question by
-  // id) — fetch them in one round-trip instead of three sequential ones.
-  const [user, session, question] = await Promise.all([
-    getOrCreateUser(env, callbackQuery.from),
-    getReadingSessionById(env, sessionId),
-    queryOne<DbTextQuestion>(
-      env,
-      `
-      SELECT
-        id,
-        text_id,
-        question_text,
-        option_a,
-        option_b,
-        option_c,
-        option_d,
-        correct_option,
-        explanation_text
-      FROM text_questions
-      WHERE id = ?
-      `,
-      [questionId]
-    ),
-  ]);
-  if (!session) {
-    await answerCallbackQuery(env, callbackQuery.id, "این تست دیگر در دسترس نیست.");
+  if (action === "BACK") {
+    await Promise.all([
+      answerCallbackQuery(env, callbackQuery.id, "باشه! بالا برو و جواب بده، بعد دوباره دکمه‌ی پایان رو بزن 👆", true),
+      editMessageText(env, chatId, messageId, EXAM_CONTROLS_TEXT, { reply_markup: examControlsKeyboard(sessionId) }),
+    ]);
     return;
   }
+
+  if (action === "SKIP") {
+    // Old one-by-one exam button: the question simply stays unanswered.
+    await Promise.all([
+      answerCallbackQuery(env, callbackQuery.id, "⏭ بی‌جواب موند", false),
+      editMessageReplyMarkup(env, chatId, messageId),
+    ]);
+    await upgradeLegacySession(env, user, session, chatId);
+    return;
+  }
+
+  if (!(OPTION_LETTERS as readonly string[]).includes(action)) {
+    await answerCallbackQuery(env, callbackQuery.id, "گزینه نامعتبر");
+    return;
+  }
+
+  const question = await getExamQuestion(env, sessionId, user.id, questionId);
   if (!question) {
     await answerCallbackQuery(env, callbackQuery.id, "سوال پیدا نشد.");
     return;
   }
 
-  const isCorrect = chosenOption === question.correct_option;
-
-  const now = new Date().toISOString();
-
+  // Record (or change) the answer. Guarded on the session still running so a
+  // tap that races the finish button can't change a graded exam.
   const updateResult = await execute(
     env,
     `UPDATE user_text_question_history
@@ -429,94 +560,40 @@ export async function handleReadingAnswerCallback(env: Env, callbackQuery: Teleg
      WHERE reading_session_id = ?
        AND user_id = ?
        AND question_id = ?
-       AND answered_at IS NULL`,
-    [isCorrect ? 1 : 0, now, session.id, user.id, questionId]
+       AND EXISTS (SELECT 1 FROM reading_sessions WHERE id = ? AND status = 'in_progress')`,
+    [action === question.correct_option ? 1 : 0, new Date().toISOString(), session.id, user.id, questionId, session.id]
   );
-
   if (updateResult.meta.changes === 0) {
-    await answerCallbackQuery(env, callbackQuery.id, "⛔️ قبلاً پاسخ دادی!");
+    await answerCallbackQuery(env, callbackQuery.id, "این آزمون تموم شده ✅");
     return;
   }
 
-  // The correct-count bump, the confirmation toast, and disabling this
-  // question's buttons are all independent — run them together. The num_correct
-  // UPDATE must land before we re-read the session below, so it's awaited here.
-  // Exam-style: no per-question feedback, just confirm + lock the buttons.
+  // Exam-style: no right/wrong hint — just show which option is picked.
   await Promise.all([
-    isCorrect
-      ? execute(
-          env,
-          `UPDATE reading_sessions SET num_correct = num_correct + 1 WHERE id = ?`,
-          [session.id]
-        )
-      : Promise.resolve(),
-    answerCallbackQuery(env, callbackQuery.id, "✅ پاسخت ثبت شد", false),
-    editMessageReplyMarkup(env, chatId, message.message_id),
+    answerCallbackQuery(env, callbackQuery.id, `✔️ گزینه ${optionLetterToNumber(action)} ثبت شد`, false),
+    editMessageText(env, chatId, messageId, buildExamQuestionText(question, action), {
+      reply_markup: buildExamQuestionKeyboard(session.id, questionId, action),
+    }),
   ]);
 
-  const freshSession = await getReadingSessionById(env, sessionId);
-  if (!freshSession) {
-    return;
-  }
-
-  const sent = await sendNextReadingQuestion(env, user, freshSession, chatId);
-  if (!sent) {
-    // All questions answered -> show the results and full answer key.
-    await sendReadingSummary(env, user, freshSession, chatId);
+  // Sessions started before the all-at-once exam only hold the questions shown
+  // so far; send the rest (plus the finish button) so they can still finish.
+  if (question.total < session.num_questions) {
+    await upgradeLegacySession(env, user, session, chatId);
   }
 }
 
-async function sendNextReadingQuestion(
-  env: Env,
-  user: DbUser,
-  session: ReadingSession,
-  chatId: number
-): Promise<boolean> {
-  const question = await getNextQuestionForSession(env, session, user.id);
-
-  if (!question) {
-    return false;
+/**
+ * A session from the old one-question-at-a-time flow: add and send its missing
+ * questions and the finish button, so the learner can complete it normally.
+ */
+async function upgradeLegacySession(env: Env, user: DbUser, session: ReadingSession, chatId: number): Promise<void> {
+  const added = await addRemainingExamQuestions(env, session, user.id);
+  if (added.length === 0) {
+    return;
   }
-
-  const success = await recordQuestionShown(env, session, user.id, question.id);
-
-  if (!success) {
-    console.warn("Duplicate question show detected. Skipping...");
-    return false;
-  }
-
-  // Progress indicator ("سوال X از N"). After recordQuestionShown, the history
-  // row count equals the index of the question we're about to show.
-  const shown = await getSessionStats(env, session.id);
-  const totalQuestions = session.num_questions || shown.total;
-  const progress = `<i>سوال ${shown.total} از ${totalQuestions}</i>`;
-
-  const messageText =
-    `${progress}\n${pe("📖")} <b>${question.question_text}</b>\n\n` +
-    `1️⃣  ${question.option_a}\n` +
-    `2️⃣  ${question.option_b}\n` +
-    `3️⃣  ${question.option_c}\n` +
-    `4️⃣  ${question.option_d}`;
-
-  const replyMarkup = {
-    inline_keyboard: [
-      [
-        { text: "1️⃣", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:A`, style: "primary" },
-        { text: "2️⃣", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:B`, style: "primary" },
-        { text: "3️⃣", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:C`, style: "primary" },
-        { text: "4️⃣", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:D`, style: "primary" }
-      ],
-      [
-        { text: "⏭ بی‌جواب رد کن", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:SKIP` }
-      ],
-      [
-        { text: "❌ انصراف و خروج", callback_data: `${CB_PREFIX.READING_ANSWER}:${session.id}:${question.id}:CANCEL`, style: "danger" }
-      ]
-    ]
-  };
-
-  await sendMessage(env, chatId, messageText, { reply_markup: replyMarkup });
-  return true;
+  await sendExamQuestions(env, session.id, added, chatId);
+  await sendExamControls(env, session.id, chatId);
 }
 
 async function sendReadingSummary(
@@ -568,6 +645,19 @@ async function sendReadingSummary(
   const { totalXp, stmts: xpStmts } = calculateAndPrepareXpForReading(env, user.id, session.id, newCorrectCount, total, guard);
 
   const batchStatements: D1PreparedStatement[] = [...xpStmts];
+  // Questions left blank count as "بدون پاسخ": mark them processed (answered_at
+  // set, is_correct NULL) like the old skip button did, and store the final score.
+  batchStatements.push(prepare(
+    env,
+    `UPDATE user_text_question_history SET answered_at = ?
+     WHERE reading_session_id = ? AND answered_at IS NULL AND ${guard.sql}`,
+    [completedAt, session.id, ...guard.params]
+  ));
+  batchStatements.push(prepare(
+    env,
+    `UPDATE reading_sessions SET num_correct = ? WHERE id = ? AND ${guard.sql}`,
+    [correct, session.id, ...guard.params]
+  ));
   if (totalXp > 0) {
     batchStatements.push(prepareUpdateSessionXp(env, session.id, totalXp, guard));
   }
@@ -599,7 +689,11 @@ async function sendReadingSummary(
 
   let text = `${pe("📊")} <b>نتیجه‌ی تست درک مطلب</b>\n`;
   text += `━━━━━━━━━━━━━━\n`;
+  const wrong = rows.filter((r) => r.is_correct === 0).length;
   text += `✅ پاسخ‌های درست: <b>${correct}</b> از <b>${total}</b>\n`;
+  if (wrong > 0) {
+    text += `❌ پاسخ‌های غلط: <b>${wrong}</b>\n`;
+  }
   if (skipped > 0) {
     text += `⬜️ بدون پاسخ: <b>${skipped}</b>\n`;
   }

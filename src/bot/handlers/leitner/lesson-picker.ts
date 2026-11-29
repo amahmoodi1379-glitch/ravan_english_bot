@@ -8,6 +8,8 @@ import {
   peekNextNewWord,
   getLessonNameById,
   getReviewStats,
+  getDueLessons,
+  countDueWordsByLesson,
 } from "../../../db/leitner";
 import {
   CB_PREFIX,
@@ -88,40 +90,132 @@ export async function handleLessonPicker(
       return;
     }
 
-    const totalPages = Math.ceil(lessons.length / LESSON_PICKER_PAGE_SIZE);
-    const startIdx = page * LESSON_PICKER_PAGE_SIZE;
-    const pageItems = lessons.slice(startIdx, startIdx + LESSON_PICKER_PAGE_SIZE);
+    const { keyboard, page: shownPage, totalPages } = buildLessonPickerKeyboard(
+      lessons,
+      page,
+      (id) => `${CB_PREFIX.LEITNER_LESSON_PICK}:s:${id}`,
+      (p) => `${CB_PREFIX.LEITNER_LESSON_PICK}:${p}`,
+      `${CB_PREFIX.LEITNER_NEW_LEVEL}:pick`
+    );
 
-    // Build keyboard: one button per lesson per row
-    const keyboard: InlineKeyboardButton[][] = [];
-    for (let i = 0; i < pageItems.length; i++) {
-      const lesson = pageItems[i];
-      const displayName = trimLessonName(lesson.lesson_name) ?? "بدون درس";
-      keyboard.push([{
-        text: `${displayName} (${lesson.word_count})`,
-        callback_data: `${CB_PREFIX.LEITNER_LESSON_PICK}:s:${lesson.lesson_id}`,
-      }]);
-    }
-
-    // Pagination buttons
-    const navRow: InlineKeyboardButton[] = [];
-    if (page > 0) {
-      navRow.push({ text: "⬅️ صفحه قبل", callback_data: `${CB_PREFIX.LEITNER_LESSON_PICK}:${page - 1}` });
-    }
-    if (page < totalPages - 1) {
-      navRow.push({ text: "➡️ صفحه بعد", callback_data: `${CB_PREFIX.LEITNER_LESSON_PICK}:${page + 1}` });
-    }
-    if (navRow.length > 0) {
-      keyboard.push(navRow);
-    }
-
-    // Home button as last row
-    keyboard.push([homeButton()]);
-
-    await sendMessage(env, chatId, "📖 انتخاب درس", {
+    await sendMessage(env, chatId, lessonPickerText(
+      "📖 <b>انتخاب درس</b>",
+      "عدد جلوی هر درس یعنی چند واژه‌ی جدید توی اون درس داری.",
+      shownPage,
+      totalPages
+    ), {
       reply_markup: { inline_keyboard: keyboard },
     });
   }
+}
+
+/** Header text for a lesson list page (with a page line only when there are several pages). */
+function lessonPickerText(title: string, hint: string, page: number, totalPages: number): string {
+  let text = `${title}\n\n${hint}\nیکی رو انتخاب کن 👇`;
+  if (totalPages > 1) text += `\n\n<i>صفحه ${page + 1} از ${totalPages}</i>`;
+  return text;
+}
+
+/**
+ * Build one page of a lesson list keyboard: one button per lesson, prev/next
+ * page buttons, a "back to the options" button and the home button.
+ * The requested page is clamped so a stale button never shows an empty page.
+ */
+export function buildLessonPickerKeyboard(
+  lessons: { lesson_id: number; lesson_name: string | null; word_count: number }[],
+  requestedPage: number,
+  selectData: (lessonId: number) => string,
+  pageData: (page: number) => string,
+  backData: string
+): { keyboard: InlineKeyboardButton[][]; page: number; totalPages: number } {
+  const totalPages = Math.max(1, Math.ceil(lessons.length / LESSON_PICKER_PAGE_SIZE));
+  const page = Math.min(Math.max(0, requestedPage), totalPages - 1);
+  const startIdx = page * LESSON_PICKER_PAGE_SIZE;
+  const pageItems = lessons.slice(startIdx, startIdx + LESSON_PICKER_PAGE_SIZE);
+
+  const keyboard: InlineKeyboardButton[][] = [];
+  for (const lesson of pageItems) {
+    const displayName = trimLessonName(lesson.lesson_name) ?? "بدون درس";
+    keyboard.push([{ text: `${displayName} (${lesson.word_count})`, callback_data: selectData(lesson.lesson_id) }]);
+  }
+
+  const navRow: InlineKeyboardButton[] = [];
+  if (page > 0) navRow.push({ text: "⬅️ صفحه قبل", callback_data: pageData(page - 1) });
+  if (page < totalPages - 1) navRow.push({ text: "➡️ صفحه بعد", callback_data: pageData(page + 1) });
+  if (navRow.length > 0) keyboard.push(navRow);
+
+  keyboard.push([{ text: "↩️ برگشت به انتخاب روش", callback_data: backData }]);
+  keyboard.push([homeButton()]);
+
+  return { keyboard, page, totalPages };
+}
+
+/**
+ * Review-by-lesson picker. parts = ["lrl", "lp", page] shows a page of lessons
+ * that have words due for review; parts = ["lrl", "ls", lessonId] starts
+ * reviewing only that lesson's due words (mode "revL:<lessonId>").
+ */
+export async function handleReviewLessonPicker(
+  env: Env,
+  callbackQuery: TelegramCallbackQuery,
+  user: DbUser,
+  chatId: number,
+  messageId: number,
+  parts: string[]
+): Promise<void> {
+  await answerCallbackQuery(env, callbackQuery.id);
+  await removeInlineKeyboard(env, chatId, messageId);
+
+  const backToLessons = { text: "📖 بازگشت به لیست درس‌ها", callback_data: `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:lp:0` };
+
+  if (parts[1] === "ls") {
+    const lessonId = parseInt(parts[2], 10);
+    if (isNaN(lessonId)) {
+      await sendMessage(env, chatId, "⚠️ درس نامعتبر. لطفاً دوباره انتخاب کن.", {
+        reply_markup: { inline_keyboard: [[backToLessons], [homeButton()]] },
+      });
+      return;
+    }
+
+    const lessonName = trimLessonName(await getLessonNameById(env, lessonId));
+    const dueCount = await countDueWordsByLesson(env, user.id, lessonName);
+    if (dueCount === 0) {
+      await sendMessage(env, chatId, "✅ این درس فعلاً واژه‌ای برای مرور نداره.", {
+        reply_markup: { inline_keyboard: [[backToLessons], [homeButton()]] },
+      });
+      return;
+    }
+
+    await sendLeitnerQuestion(env, user, chatId, `revL:${lessonId}`);
+    return;
+  }
+
+  const page = Math.max(0, parseInt(parts[2], 10) || 0);
+  const lessons = await getDueLessons(env, user.id);
+
+  if (lessons.length === 0) {
+    await sendMessage(env, chatId, "✅ مرورهای امروز تکمیل شده! 🎉", {
+      reply_markup: { inline_keyboard: [[homeButton()]] },
+    });
+    return;
+  }
+
+  const { keyboard, page: shownPage, totalPages } = buildLessonPickerKeyboard(
+    lessons,
+    page,
+    (id) => `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:ls:${id}`,
+    (p) => `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:lp:${p}`,
+    `${CB_PREFIX.LEITNER_REVIEW_LEVEL}:pick`
+  );
+
+  await sendMessage(env, chatId, lessonPickerText(
+    "📖 <b>مرور بر اساس درس</b>",
+    "عدد جلوی هر درس یعنی چند واژه از اون درس امروز منتظر مرورن.",
+    shownPage,
+    totalPages
+  ), {
+    reply_markup: { inline_keyboard: keyboard },
+  });
 }
 
 /**

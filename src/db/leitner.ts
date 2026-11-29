@@ -161,12 +161,26 @@ export async function countNewWordsByLevel(env: Env, userId: number): Promise<{ 
 
 /**
  * Pick the next word due for review (only words the user has already seen).
- * Priority: most overdue first. Only words with at least one question.
- * Optionally filters by word level.
+ * Priority: most overdue first (or book order when `order` is "book").
+ * Only words with at least one question. Optionally filters by word level.
  */
-export async function pickNextReviewWord(env: Env, userId: number, level?: number): Promise<DbWord | null> {
+export async function pickNextReviewWord(
+  env: Env,
+  userId: number,
+  level?: number,
+  order: "due" | "book" = "due"
+): Promise<DbWord | null> {
   const levelFilter = level ? ` AND w.level = ?` : '';
   const params: unknown[] = level ? [userId, level] : [userId];
+  // "due": most overdue first (best for memory). "book": the word's position in
+  // the book (order_index), so the learner reviews lesson by lesson like new words.
+  // A word rated "Again" becomes due immediately; in book order it would come
+  // straight back, so words reviewed in the last hour go to the end of the queue
+  // (the "due" order gets this for free since their next_review_date is newest).
+  const orderSql = order === "book"
+    ? `CASE WHEN s.last_reviewed_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour') THEN 1 ELSE 0 END ASC,
+       w.order_index ASC, w.id ASC`
+    : `s.next_review_date ASC, w.order_index ASC`;
   const row = await queryOne<DbWord>(
     env,
     `
@@ -180,7 +194,7 @@ export async function pickNextReviewWord(env: Env, userId: number, level?: numbe
       AND s.card_state != 0
       AND s.next_review_date <= ${NOW_ISO}
       AND EXISTS (SELECT 1 FROM word_questions q WHERE q.word_id = w.id)
-    ORDER BY s.next_review_date ASC, w.order_index ASC
+    ORDER BY ${orderSql}
     LIMIT 1
     `,
     params
@@ -717,6 +731,99 @@ export async function peekNextNewWord(
     LIMIT 1
     `,
     params
+  );
+  return row ?? null;
+}
+
+// --- Review by lesson ---
+
+/**
+ * SQL fragment + params that restrict `w` to one lesson (trimmed comparison).
+ * null matches words whose lesson_name is NULL or empty/whitespace-only.
+ */
+function lessonFilterSql(lessonName: string | null): { sql: string; params: unknown[] } {
+  if (lessonName === null) {
+    return { sql: ` AND (TRIM(w.lesson_name) IS NULL OR TRIM(w.lesson_name) = '')`, params: [] };
+  }
+  return { sql: ` AND TRIM(w.lesson_name) = ?`, params: [lessonName.trim()] };
+}
+
+/** WHERE body shared by every "due for review" query (alias s = state row, w = word). */
+const DUE_WHERE = `
+      s.user_id = ?
+      AND s.ignored = 0
+      AND w.is_active = 1
+      AND s.card_state != 0
+      AND s.next_review_date <= ${NOW_ISO}
+      AND EXISTS (SELECT 1 FROM word_questions q WHERE q.word_id = w.id)`;
+
+/**
+ * Lessons that have at least one word due for review right now, in book order
+ * (words with no lesson last). lesson_id is the MIN word id of the group's due
+ * words — a stable handle that getLessonNameById resolves back to the name.
+ */
+export async function getDueLessons(
+  env: Env,
+  userId: number
+): Promise<{ lesson_id: number; lesson_name: string | null; word_count: number; min_order: number }[]> {
+  return await queryAll<{ lesson_id: number; lesson_name: string | null; word_count: number; min_order: number }>(
+    env,
+    `
+    SELECT MIN(w.id) AS lesson_id,
+           NULLIF(TRIM(w.lesson_name), '') AS lesson_name,
+           COUNT(*) AS word_count,
+           MIN(w.order_index) AS min_order
+    FROM user_words_sm2 s
+    JOIN words w ON w.id = s.word_id
+    WHERE ${DUE_WHERE}
+    GROUP BY NULLIF(TRIM(w.lesson_name), '')
+    ORDER BY
+      CASE WHEN NULLIF(TRIM(w.lesson_name), '') IS NULL THEN 1 ELSE 0 END,
+      min_order ASC
+    `,
+    [userId]
+  );
+}
+
+/** Count words of one lesson that are due for review right now. */
+export async function countDueWordsByLesson(
+  env: Env,
+  userId: number,
+  lessonName: string | null
+): Promise<number> {
+  const f = lessonFilterSql(lessonName);
+  const row = await queryOne<{ cnt: number }>(
+    env,
+    `
+    SELECT COUNT(*) as cnt
+    FROM user_words_sm2 s
+    JOIN words w ON w.id = s.word_id
+    WHERE ${DUE_WHERE}${f.sql}
+    `,
+    [userId, ...f.params]
+  );
+  return row?.cnt ?? 0;
+}
+
+/** Pick the next due word within one lesson, most overdue first. */
+export async function pickNextReviewWordByLesson(
+  env: Env,
+  userId: number,
+  lessonName: string | null
+): Promise<DbWord | null> {
+  const f = lessonFilterSql(lessonName);
+  const row = await queryOne<DbWord>(
+    env,
+    `
+    SELECT w.id, w.english, w.persian, w.level, w.lesson_name, w.synonyms, w.antonyms, w.order_index,
+           s.question_stage
+    FROM user_words_sm2 s
+    JOIN words w ON w.id = s.word_id
+    WHERE ${DUE_WHERE}${f.sql}
+    ORDER BY s.next_review_date ASC, w.order_index ASC
+    LIMIT 1
+    `,
+    [userId, ...f.params]
   );
   return row ?? null;
 }
